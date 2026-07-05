@@ -70,7 +70,8 @@ class PlaybookBacktestHarnessTest {
                               double entry, double sl, double tp1, double rr,
                               double zoneHigh, double zoneLow, double atr,
                               Double ema20h, Double ema50h,
-                              double premiumTop, double discountBottom, double equilibrium) {
+                              double premiumTop, double discountBottom, double equilibrium,
+                              String regime) {
         long decisionTime() { return candleTs + TEN_MIN; }
     }
 
@@ -223,6 +224,10 @@ class PlaybookBacktestHarnessTest {
         int h = lastIndexLeq(t1h, evalTime - 3_600);
         Double e20 = (h >= 0 && !Double.isNaN(ema20[h])) ? ema20[h] : null;
         Double e50 = (h >= 0 && !Double.isNaN(ema50[h])) ? ema50[h] : null;
+        // Production regime at decision time — the exact AlertService wiring:
+        // detect(ema9, ema50, ema200, bbTrendExpanding) on the same causal snapshot.
+        String regime = new com.riskdesk.domain.engine.indicators.MarketRegimeDetector()
+            .detect(snap.ema9(), snap.ema50(), snap.ema200(), snap.bbTrendExpanding());
         return new DecisionRec(
             candleTs,
             eval.checklistScore(),
@@ -239,7 +244,8 @@ class PlaybookBacktestHarnessTest {
             e20, e50,
             snap.premiumZoneTop() != null ? snap.premiumZoneTop().doubleValue() : 0,
             snap.discountZoneBottom() != null ? snap.discountZoneBottom().doubleValue() : 0,
-            snap.equilibriumLevel() != null ? snap.equilibriumLevel().doubleValue() : 0);
+            snap.equilibriumLevel() != null ? snap.equilibriumLevel().doubleValue() : 0,
+            regime);
     }
 
     private static double[] ema(double[] v, int p) {
@@ -1065,6 +1071,276 @@ class PlaybookBacktestHarnessTest {
         System.out.println("\nLegend: ZONE=limit at broken zone level · MID=halfway current↔zone · "
             + "SKIP=baseline (no trade). eligible=late signals that broke past the zone. "
             + "exp=net/resolved trade (must beat $0 to add edge).");
+    }
+
+    // ── TRACK B: confirmation walk-forward & robustness study ────────────────
+    // The shipped MNQ_10M_CONFIRMATION profile (buy-stop zoneHigh / sell-stop zoneLow,
+    // ATR 1.5/2.25, invalidation 0.5×ATR, arm 1h, score>=5, LONG=RTH SHORT=NO_ON) was
+    // validated FULL-WINDOW only (#450). Forward paper (Jun-16→Jul-01) shows decay and a
+    // dead LONG leg. This study answers, without re-tuning any bracket parameter:
+    //   H1 — is the LONG leg weak out-of-June, or is June regime noise?
+    //   H2 — is a late-session entry cutoff (14:30 ET) additive across months?
+    //   H3 — does gating on the PRODUCTION MarketRegimeDetector (captured per decision
+    //        in Phase A) concentrate the edge (PF up, DD down) without killing n?
+    // plus an anchored walk-forward: pick the best variant on months < M, score month M.
+
+    private record WfVariant(String leg, int cutoffMin, String regimeGate) {
+        String label() {
+            return String.format("%-5s %s %s", leg,
+                cutoffMin > 0 ? String.format("cut=%02d:%02d", cutoffMin / 60, cutoffMin % 60) : "cut=none ",
+                "NONE".equals(regimeGate) ? "reg=none     " : "reg=" + regimeGate);
+        }
+        String sess() { return "LONG".equals(leg) ? "RTH" : "NO_ON"; }
+    }
+
+    /** ALIGN = production detector trending in the trade direction; NOCOUNTER = merely not against it. */
+    private static boolean regimeAllows(String gate, String regime, boolean isShort) {
+        if ("NONE".equals(gate)) return true;
+        if (regime == null) return false;           // gated variants require a known regime
+        return switch (gate) {
+            case "ALIGN" -> isShort ? "TRENDING_DOWN".equals(regime) : "TRENDING_UP".equals(regime);
+            case "NOCOUNTER" -> isShort ? !"TRENDING_UP".equals(regime) : !"TRENDING_DOWN".equals(regime);
+            default -> true;
+        };
+    }
+
+    private static boolean beforeCutoff(long epoch, int cutoffMin) {
+        if (cutoffMin <= 0) return true;
+        java.time.LocalTime t = Instant.ofEpochSecond(epoch).atZone(ET).toLocalTime();
+        return t.getHour() * 60 + t.getMinute() < cutoffMin;
+    }
+
+    private static String monthOf(long epoch) {
+        return Instant.ofEpochSecond(epoch).toString().substring(0, 7);
+    }
+
+    /** K=1 portfolio of one leg with the shipped brackets; only cutoff/regime gates vary. */
+    private Result simulateConfVariant(List<DecisionRec> decisions, WfVariant v,
+                                       long[] t1, double[] o1, double[] h1, double[] l1) {
+        MechConfig mc = new MechConfig("BREAKOUT", "ATR", 1.5, 2.25, false, v.sess(), 5, 1, v.leg());
+        List<Sim> sims = new ArrayList<>();
+        Sim last = null;
+        for (DecisionRec d : decisions) {
+            if (!beforeCutoff(d.decisionTime(), v.cutoffMin())) continue;
+            if (!regimeAllows(v.regimeGate(), d.regime(), "SHORT".equals(d.dir()))) continue;
+            Sim s = buildMechSim(d, mc);
+            if (s == null) continue;
+            long now = d.decisionTime();
+            if (last != null && last.openAt(now)) continue;
+            if (zoneCooldownBlocked(sims, d, s.entry, now)) continue;
+            walkMech(s, mc, t1, o1, h1, l1);
+            sims.add(s);
+            last = s;
+        }
+        return aggregate(v.label(), sims);
+    }
+
+    /** Both legs sharing one K=1 account — the realistic armed-profile view. */
+    private Result simulateConfCombined(List<DecisionRec> decisions, String label,
+                                        WfVariant longV, WfVariant shortV,
+                                        long[] t1, double[] o1, double[] h1, double[] l1) {
+        MechConfig mcL = new MechConfig("BREAKOUT", "ATR", 1.5, 2.25, false, "RTH", 5, 1, "LONG");
+        MechConfig mcS = new MechConfig("BREAKOUT", "ATR", 1.5, 2.25, false, "NO_ON", 5, 1, "SHORT");
+        List<Sim> sims = new ArrayList<>();
+        Sim last = null;
+        for (DecisionRec d : decisions) {
+            boolean isShort = "SHORT".equals(d.dir());
+            WfVariant v = isShort ? shortV : longV;
+            if (v == null) continue;                                     // leg disabled
+            if (!beforeCutoff(d.decisionTime(), v.cutoffMin())) continue;
+            if (!regimeAllows(v.regimeGate(), d.regime(), isShort)) continue;
+            Sim s = buildMechSim(d, isShort ? mcS : mcL);
+            if (s == null) continue;
+            long now = d.decisionTime();
+            if (last != null && last.openAt(now)) continue;
+            if (zoneCooldownBlocked(sims, d, s.entry, now)) continue;
+            walkMech(s, isShort ? mcS : mcL, t1, o1, h1, l1);
+            sims.add(s);
+            last = s;
+        }
+        return aggregate(label, sims);
+    }
+
+    private static String fmtMonthly(Result r) {
+        StringBuilder sb = new StringBuilder();
+        r.monthlyPnl().forEach((m, p) -> sb.append(m.substring(5)).append(":").append(Math.round(p)).append("$ "));
+        return sb.toString();
+    }
+
+    @Test
+    void runConfirmationWalkForwardStudy() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeTrue(
+            new File(F_1M).exists() && new File(F_10M).exists() && new File(F_1H).exists(),
+            "candle data files not present — skipping");
+        List<Bar> b1m = loadBars(F_1M);
+        List<Bar> b10m = loadBars(F_10M);
+        List<Bar> b1h = loadBars(F_1H);
+        System.out.printf("loaded: 1m=%d 10m=%d 1h=%d%n", b1m.size(), b10m.size(), b1h.size());
+
+        File cache = new File(DIR + "/pb_wf_decisions.json");
+        List<DecisionRec> decisions;
+        if (cache.exists()) {
+            decisions = M.readValue(cache, new TypeReference<>() {});
+            System.out.printf("phase A: loaded %d cached decisions from %s%n", decisions.size(), cache);
+        } else {
+            long t0 = System.currentTimeMillis();
+            decisions = computeDecisions(toCandles(b10m, "10m"), toCandles(b1h, "1h"));
+            System.out.printf("phase A: %d decisions in %.0fs%n", decisions.size(),
+                (System.currentTimeMillis() - t0) / 1000.0);
+            M.writerWithDefaultPrettyPrinter().writeValue(cache, decisions);
+        }
+
+        long[] t1 = b1m.stream().mapToLong(Bar::t).toArray();
+        double[] o1 = b1m.stream().mapToDouble(Bar::o).toArray();
+        double[] h1 = b1m.stream().mapToDouble(Bar::h).toArray();
+        double[] l1 = b1m.stream().mapToDouble(Bar::l).toArray();
+        decisions = filterConsistent(decisions, t1, o1);
+
+        // regime distribution per direction (context for H3 selectivity)
+        Map<String, Integer> regDist = new java.util.TreeMap<>();
+        for (DecisionRec d : decisions) {
+            regDist.merge(d.dir() + "/" + d.regime(), 1, Integer::sum);
+        }
+        System.out.println("\nregime distribution (dir/regime): " + regDist);
+
+        // ── 0) parity vs #450: baseline legs restricted to the original window ──
+        long parityEnd = Instant.parse("2026-06-10T23:59:59Z").getEpochSecond();
+        List<DecisionRec> parityDecs = decisions.stream()
+            .filter(d -> d.decisionTime() <= parityEnd).toList();
+        System.out.println("\n===== PARITY CHECK vs #450 (window <= 2026-06-10) =====");
+        System.out.println("expected: LONG RTH ~ +$5k PF~1.30 · SHORT NO_ON ~ +$9.5k PF~1.46");
+        for (String leg : List.of("LONG", "SHORT")) {
+            Result r = simulateConfVariant(parityDecs, new WfVariant(leg, 0, "NONE"), t1, o1, h1, l1);
+            System.out.println("  " + fmt(r));
+        }
+
+        // ── 1) full-window variant table + monthly PnL (H1/H2/H3 full-sample view) ──
+        List<WfVariant> grid = new ArrayList<>();
+        for (String leg : List.of("LONG", "SHORT"))
+            for (int cut : new int[]{0, 14 * 60 + 30})
+                for (String reg : List.of("NONE", "NOCOUNTER", "ALIGN"))
+                    grid.add(new WfVariant(leg, cut, reg));
+
+        System.out.println("\n===== FULL-WINDOW VARIANTS (no bracket re-tuning; $2/RT) =====");
+        Map<String, Result> fullByLabel = new java.util.LinkedHashMap<>();
+        for (WfVariant v : grid) {
+            Result r = simulateConfVariant(decisions, v, t1, o1, h1, l1);
+            fullByLabel.put(v.label(), r);
+            System.out.println("  " + fmt(r));
+            System.out.println("      monthly: " + fmtMonthly(r));
+        }
+
+        // ── 2) anchored walk-forward per leg (train = months < M, test = M) ──
+        List<String> months = decisions.stream()
+            .map(d -> monthOf(d.decisionTime())).distinct().sorted().toList();
+        System.out.println("\n===== ANCHORED WALK-FORWARD (min 2 train months, select by train PF, min 15 resolved) =====");
+        Map<String, double[]> oosByLeg = new java.util.LinkedHashMap<>(); // leg -> [chosenNet, baselineNet]
+        for (String leg : List.of("LONG", "SHORT")) {
+            System.out.println("  -- leg " + leg + " --");
+            double oosChosen = 0, oosBase = 0;
+            for (int tm = 2; tm < months.size(); tm++) {
+                final String testM = months.get(tm);
+                final int tmF = tm;
+                List<DecisionRec> train = decisions.stream()
+                    .filter(d -> months.indexOf(monthOf(d.decisionTime())) < tmF).toList();
+                List<DecisionRec> test = decisions.stream()
+                    .filter(d -> monthOf(d.decisionTime()).equals(testM)).toList();
+                WfVariant bestV = null;
+                Result bestR = null;
+                for (WfVariant v : grid) {
+                    if (!v.leg().equals(leg)) continue;
+                    Result r = simulateConfVariant(train, v, t1, o1, h1, l1);
+                    int resolved = r.wins() + r.losses();
+                    if (resolved < 15) continue;
+                    if (bestR == null || better(r, bestR)) { bestR = r; bestV = v; }
+                }
+                if (bestV == null) { System.out.printf("    %s: no eligible train variant%n", testM); continue; }
+                Result testChosen = simulateConfVariant(test, bestV, t1, o1, h1, l1);
+                Result testBase = simulateConfVariant(test, new WfVariant(leg, 0, "NONE"), t1, o1, h1, l1);
+                oosChosen += testChosen.netPnl();
+                oosBase += testBase.netPnl();
+                System.out.printf("    %s: chose [%s] train(PF %.2f, n=%d) -> TEST net %+7.0f$ (W%d/L%d) | baseline %+7.0f$ (W%d/L%d)%n",
+                    testM, bestV.label().strip(), bestR.profitFactor(), bestR.wins() + bestR.losses(),
+                    testChosen.netPnl(), testChosen.wins(), testChosen.losses(),
+                    testBase.netPnl(), testBase.wins(), testBase.losses());
+            }
+            oosByLeg.put(leg, new double[]{oosChosen, oosBase});
+            System.out.printf("    OOS total: chosen %+.0f$ vs baseline %+.0f$%n", oosChosen, oosBase);
+        }
+
+        // ── 3) combined dual-leg portfolio: shipped baseline vs best full-window gated ──
+        System.out.println("\n===== COMBINED PORTFOLIO (dual-leg K=1) =====");
+        Result shipped = simulateConfCombined(decisions, "SHIPPED (both legs, no gates)",
+            new WfVariant("LONG", 0, "NONE"), new WfVariant("SHORT", 0, "NONE"), t1, o1, h1, l1);
+        System.out.println("  " + fmt(shipped));
+        System.out.println("      monthly: " + fmtMonthly(shipped));
+
+        M.writerWithDefaultPrettyPrinter().writeValue(
+            new File(DIR + "/pb_wf_results.json"), new ArrayList<>(fullByLabel.values()));
+        System.out.println("\nfull results: " + DIR + "/pb_wf_results.json");
+    }
+
+    /**
+     * Live-window reconciliation: replay ONLY the paper-live window (Jun-16 → Jul-03) and
+     * print per-day resolved P&L per leg, to compare against the dashboard paper results
+     * (theo +533$, LONG −879$ 2W/8L, SHORT +1413$ 15W/16L over Jun-16→Jul-01). Answers
+     * whether the backtest's strong June came from Jun-1→14 or diverges from live sim.
+     */
+    @Test
+    void runLiveWindowReconciliation() throws Exception {
+        File cache = new File(DIR + "/pb_wf_decisions.json");
+        org.junit.jupiter.api.Assumptions.assumeTrue(
+            new File(F_1M).exists() && cache.exists(), "data files absent — skipping");
+        List<Bar> b1m = loadBars(F_1M);
+        List<DecisionRec> decisions = M.readValue(cache, new TypeReference<>() {});
+        long[] t1 = b1m.stream().mapToLong(Bar::t).toArray();
+        double[] o1 = b1m.stream().mapToDouble(Bar::o).toArray();
+        double[] h1 = b1m.stream().mapToDouble(Bar::h).toArray();
+        double[] l1 = b1m.stream().mapToDouble(Bar::l).toArray();
+        decisions = filterConsistent(decisions, t1, o1);
+
+        for (String[] win : List.of(new String[]{"JUN-01→15 (pre-live)", "2026-06-01T00:00:00Z", "2026-06-16T00:00:00Z"},
+                                    new String[]{"JUN-16→JUL-03 (live window)", "2026-06-16T00:00:00Z", "2026-07-04T00:00:00Z"})) {
+            long a = Instant.parse(win[1]).getEpochSecond(), z = Instant.parse(win[2]).getEpochSecond();
+            List<DecisionRec> sub = decisions.stream()
+                .filter(d -> d.decisionTime() >= a && d.decisionTime() < z).toList();
+            System.out.println("\n===== " + win[0] + " — " + sub.size() + " decisions =====");
+            for (String leg : List.of("LONG", "SHORT")) {
+                MechConfig mc = new MechConfig("BREAKOUT", "ATR", 1.5, 2.25, false,
+                    "LONG".equals(leg) ? "RTH" : "NO_ON", 5, 1, leg);
+                List<Sim> sims = new ArrayList<>();
+                Sim last = null;
+                for (DecisionRec d : sub) {
+                    Sim s = buildMechSim(d, mc);
+                    if (s == null) continue;
+                    long now = d.decisionTime();
+                    if (last != null && last.openAt(now)) continue;
+                    if (zoneCooldownBlocked(sims, d, s.entry, now)) continue;
+                    walkMech(s, mc, t1, o1, h1, l1);
+                    sims.add(s);
+                    last = s;
+                }
+                System.out.println("  " + fmt(aggregate(leg + " baseline", sims)));
+                for (Sim s : sims) {
+                    if (s.status == St.WIN || s.status == St.LOSS) {
+                        System.out.printf("      %s %-5s %-4s entry=%.2f pnl=%+.0f$%n",
+                            Instant.ofEpochSecond(s.d.decisionTime()).toString().substring(0, 16),
+                            leg, s.status, s.entry, s.pnl());
+                    }
+                }
+            }
+            Result comb = simulateConfCombined(sub, "COMBINED",
+                new WfVariant("LONG", 0, "NONE"), new WfVariant("SHORT", 0, "NONE"), t1, o1, h1, l1);
+            System.out.println("  " + fmt(comb));
+        }
+    }
+
+    /** Train-selection order: PF first, net PnL tiebreak. */
+    private static boolean better(Result a, Result b) {
+        if (Math.abs(a.profitFactor() - b.profitFactor()) > 1e-9) {
+            return a.profitFactor() > b.profitFactor();
+        }
+        return a.netPnl() > b.netPnl();
     }
 
     // ── entry point ───────────────────────────────────────────────────────────
